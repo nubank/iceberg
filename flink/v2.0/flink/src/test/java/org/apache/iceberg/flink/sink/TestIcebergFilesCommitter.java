@@ -730,6 +730,47 @@ public class TestIcebergFilesCommitter extends TestBase {
     }
   }
 
+  /**
+   * Bounded source in streaming mode with checkpoints after tasks finish: writer subtasks that
+   * finish early emit their last files with END_INPUT_CHECKPOINT_ID (Long.MAX_VALUE). If a
+   * checkpoint happens between two subtasks finishing, the second subtask's manifest overwrites the
+   * first one under the same key in dataFilesPerCheckpoint, and the first subtask's data is lost.
+   */
+  @TestTemplate
+  public void testEndInputResultsOfEarlyFinishedSubtasksAreNotLost() throws Exception {
+    long timestamp = 0;
+    JobID jobId = new JobID();
+    try (OneInputStreamOperatorTestHarness<FlinkWriteResult, Void> harness =
+        createStreamSink(jobId)) {
+      harness.setup();
+      harness.open();
+
+      // Writer subtask A finishes and flushes its remaining data with END_INPUT_CHECKPOINT_ID.
+      RowData rowA = SimpleDataUtil.createRowData(1, "subtask-A");
+      DataFile fileA = writeDataFile("data-A", ImmutableList.of(rowA));
+      harness.processElement(of(IcebergStreamWriter.END_INPUT_CHECKPOINT_ID, fileA), ++timestamp);
+
+      // Other subtasks are still running, so checkpoint 1 happens and completes.
+      harness.snapshot(1, ++timestamp);
+      harness.notifyOfCompletedCheckpoint(1);
+
+      // Writer subtask B finishes and flushes its remaining data with END_INPUT_CHECKPOINT_ID.
+      RowData rowB = SimpleDataUtil.createRowData(2, "subtask-B");
+      DataFile fileB = writeDataFile("data-B", ImmutableList.of(rowB));
+      harness.processElement(of(IcebergStreamWriter.END_INPUT_CHECKPOINT_ID, fileB), ++timestamp);
+
+      // Checkpoint 2 happens and completes.
+      harness.snapshot(2, ++timestamp);
+      harness.notifyOfCompletedCheckpoint(2);
+
+      // All writers are finished, so the committer receives end of input.
+      ((BoundedOneInput) harness.getOneInputOperator()).endInput();
+
+      // Expected: rows from both subtasks. Actual: only subtask B's row, subtask A's row is lost.
+      SimpleDataUtil.assertTableRows(table, ImmutableList.of(rowA, rowB), branch);
+    }
+  }
+
   @TestTemplate
   public void testFlinkManifests() throws Exception {
     long timestamp = 0;
